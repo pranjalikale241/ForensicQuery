@@ -1,4 +1,4 @@
 streamlit
 pandas
 pypdf
-scikit-learn
+supabase

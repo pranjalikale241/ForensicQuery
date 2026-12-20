@@ -1,16 +1,18 @@
 import streamlit as st
 import pandas as pd
 from pypdf import PdfReader
+from supabase import create_client
 from io import BytesIO
+from collections import Counter
 import re
 import math
 import html
-from collections import Counter
 
 
-# =====================================================
+# =========================================================
 # PAGE CONFIGURATION
-# =====================================================
+# =========================================================
+
 st.set_page_config(
     page_title="ForensicQuery",
     page_icon="🔎",
@@ -19,800 +21,1187 @@ st.set_page_config(
 
 MIN_RELEVANCE_SCORE = 0.08
 
-
-# =====================================================
-# TEXT PROCESSING
-# =====================================================
 STOP_WORDS = {
-    "a", "an", "the", "is", "are", "was", "were",
-    "of", "to", "from", "in", "on", "at", "by",
-    "for", "and", "or", "with", "as", "this",
-    "that", "find", "all", "involving",
-    "account", "accounts", "ip", "address",
-    "show", "me", "what", "which", "who",
-    "about", "related", "give", "details"
+    "the", "is", "are", "was", "were", "a", "an", "and",
+    "or", "of", "to", "in", "on", "for", "with", "by",
+    "from", "at", "as", "this", "that", "these", "those",
+    "find", "show", "me", "all", "involving", "related",
+    "about", "between", "into", "which", "who", "what",
+    "where", "when", "has", "have", "had", "been"
 }
 
 
+# =========================================================
+# SESSION STATE INITIALIZATION
+# =========================================================
+
+if "user" not in st.session_state:
+    st.session_state.user = None
+
+if "supabase_client" not in st.session_state:
+    st.session_state.supabase_client = None
+
+if "last_search" not in st.session_state:
+    st.session_state.last_search = None
+
+
+# =========================================================
+# SUPABASE CONNECTION
+# =========================================================
+
+def get_supabase_client():
+
+    try:
+        if st.session_state.supabase_client is None:
+
+            if "supabase" not in st.secrets:
+                raise ValueError(
+                    "The [supabase] section is missing from "
+                    ".streamlit/secrets.toml"
+                )
+
+            url = st.secrets["supabase"].get("url")
+            key = st.secrets["supabase"].get("key")
+
+            if not url:
+                raise ValueError("Supabase URL is missing.")
+
+            if not key:
+                raise ValueError("Supabase publishable key is missing.")
+
+            if not url.startswith("https://"):
+                raise ValueError("Supabase URL must start with https://")
+
+            st.session_state.supabase_client = create_client(
+                url,
+                key
+            )
+
+        return st.session_state.supabase_client
+
+    except Exception as e:
+
+        st.error("Supabase connection failed.")
+        st.exception(e)
+
+        st.info(
+            "Check your .streamlit/secrets.toml file, "
+            "Supabase URL, publishable key and internet connection."
+        )
+
+        st.stop()
+
+
+# =========================================================
+# AUTHENTICATION FUNCTIONS
+# =========================================================
+
+def login_user(email, password):
+
+    try:
+        supabase = get_supabase_client()
+
+        response = supabase.auth.sign_in_with_password({
+            "email": email,
+            "password": password
+        })
+
+        if response.user:
+
+            st.session_state.user = {
+                "id": str(response.user.id),
+                "email": response.user.email
+            }
+
+            st.session_state.last_search = None
+
+            st.success("Login successful!")
+            st.rerun()
+
+    except Exception as e:
+        st.error(f"Login failed: {str(e)}")
+
+
+def register_user(email, password):
+
+    try:
+        supabase = get_supabase_client()
+
+        response = supabase.auth.sign_up({
+            "email": email,
+            "password": password
+        })
+
+        if response.user:
+
+            if response.session:
+
+                st.session_state.user = {
+                    "id": str(response.user.id),
+                    "email": response.user.email
+                }
+
+                st.success("Account created successfully!")
+                st.rerun()
+
+            else:
+
+                st.success(
+                    "Account created! Please check your email "
+                    "and confirm your account before logging in."
+                )
+
+        else:
+            st.error("Account creation failed.")
+
+    except Exception as e:
+        st.error(f"Registration failed: {str(e)}")
+
+
+def logout_user():
+
+    try:
+        supabase = get_supabase_client()
+        supabase.auth.sign_out()
+
+    except Exception:
+        pass
+
+    st.session_state.user = None
+    st.session_state.supabase_client = None
+    st.session_state.last_search = None
+
+    st.rerun()
+
+
+# =========================================================
+# TOKENIZATION
+# =========================================================
+
 def tokenize(text):
-    words = re.findall(r"\b[a-zA-Z0-9.]+\b", text.lower())
-    return [word for word in words if word not in STOP_WORDS]
 
+    words = re.findall(r"\b[a-zA-Z0-9_.@:-]+\b", str(text).lower())
 
-# =====================================================
-# IDENTIFIER EXTRACTION
-# =====================================================
-def extract_identifiers(text):
-    patterns = [
-        r"\b[A-Z]{1,5}\d+\b",
-        r"\b\d{1,3}(?:\.\d{1,3}){3}\b"
+    return [
+        word for word in words
+        if word not in STOP_WORDS and len(word) > 1
     ]
+
+
+# =========================================================
+# IDENTIFIER EXTRACTION
+# =========================================================
+
+def extract_identifiers(text):
 
     identifiers = set()
 
+    patterns = [
+        r"\b[A-Z]{1,5}\d{2,10}\b",
+        r"\b\d{1,4}[.-]\d{1,4}[.-]\d{1,4}[.-]\d{1,4}\b",
+        r"\b[A-Z]{2,5}-\d{2,10}\b"
+    ]
+
     for pattern in patterns:
-        matches = re.findall(pattern, text, re.IGNORECASE)
-        identifiers.update(item.lower() for item in matches)
+
+        matches = re.findall(
+            pattern,
+            str(text),
+            re.IGNORECASE
+        )
+
+        for match in matches:
+            identifiers.add(match.lower())
 
     return identifiers
 
 
-# =====================================================
-# TF-IDF SEARCH ENGINE
-# =====================================================
-def search_evidence(documents, question):
-    if not documents:
-        return []
+# =========================================================
+# DOCUMENT SECTION EXTRACTION
+# =========================================================
 
-    tokenized_docs = [tokenize(doc) for doc in documents]
-    query_tokens = tokenize(question)
+def split_into_sections(text, filename):
 
-    if not query_tokens:
-        return [0.0] * len(documents)
+    sections = []
 
-    total_docs = len(documents)
-    document_frequency = Counter()
+    paragraphs = re.split(r"\n\s*\n", text)
 
-    for tokens in tokenized_docs:
-        document_frequency.update(set(tokens))
+    for index, paragraph in enumerate(paragraphs):
 
-    idf = {
-        word: math.log(
-            (total_docs + 1) / (document_frequency[word] + 1)
-        ) + 1
-        for word in document_frequency
-    }
+        paragraph = paragraph.strip()
 
-    query_counts = Counter(query_tokens)
-    query_vector = {}
+        if len(paragraph) > 10:
 
-    for word, count in query_counts.items():
-        if word in idf:
-            query_vector[word] = (
-                count / max(len(query_tokens), 1)
-            ) * idf[word]
+            sections.append({
+                "content": paragraph,
+                "file": filename,
+                "location": f"Section {index + 1}"
+            })
 
-    query_norm = math.sqrt(
-        sum(value ** 2 for value in query_vector.values())
-    )
+    if not sections and text.strip():
 
-    query_identifiers = extract_identifiers(question)
-    scores = []
+        sections.append({
+            "content": text.strip(),
+            "file": filename,
+            "location": "Full document"
+        })
 
-    for index, tokens in enumerate(tokenized_docs):
-        frequencies = Counter(tokens)
-        total_words = len(tokens)
-
-        if total_words == 0:
-            scores.append(0.0)
-            continue
-
-        document_vector = {
-            word: (count / total_words) * idf[word]
-            for word, count in frequencies.items()
-        }
-
-        doc_norm = math.sqrt(
-            sum(value ** 2 for value in document_vector.values())
-        )
-
-        dot_product = sum(
-            value * query_vector.get(word, 0)
-            for word, value in document_vector.items()
-        )
-
-        if doc_norm and query_norm:
-            similarity = dot_product / (doc_norm * query_norm)
-        else:
-            similarity = 0.0
-
-        document_identifiers = extract_identifiers(documents[index])
-        matched_identifiers = query_identifiers & document_identifiers
-
-        identifier_bonus = min(
-            len(matched_identifiers) * 0.5,
-            0.8
-        )
-
-        matched_keywords = set(query_tokens) & set(tokens)
-
-        # If the query contains an identifier but the document
-        # does not contain it, require at least two keyword matches.
-        if query_identifiers and not matched_identifiers:
-            if len(matched_keywords) < 2:
-                scores.append(0.0)
-                continue
-
-        final_score = min(similarity + identifier_bonus, 1.0)
-        scores.append(final_score)
-
-    return scores
+    return sections
 
 
-# =====================================================
-# MATCH CLASSIFICATION
-# =====================================================
-def classify_match(document, question):
-    query_identifiers = extract_identifiers(question)
-    document_identifiers = extract_identifiers(document)
-
-    exact_matches = query_identifiers & document_identifiers
-
-    query_words = set(tokenize(question))
-    document_words = set(tokenize(document))
-
-    matched_keywords = query_words & document_words
-
-    if exact_matches:
-        return (
-            "Exact Identifier Match",
-            sorted(exact_matches),
-            sorted(matched_keywords)
-        )
-
-    return (
-        "Keyword Match",
-        [],
-        sorted(matched_keywords)
-    )
-
-
-# =====================================================
-# EVIDENCE HIGHLIGHTING
-# =====================================================
-def highlight_evidence(document, keywords, identifiers):
-    terms = sorted(
-        set(keywords + identifiers),
-        key=len,
-        reverse=True
-    )
-
-    escaped_document = html.escape(document)
-
-    if not terms:
-        return escaped_document
-
-    safe_terms = [html.escape(term) for term in terms]
-
-    pattern = re.compile(
-        "(" + "|".join(re.escape(term) for term in safe_terms) + ")",
-        re.IGNORECASE
-    )
-
-    return pattern.sub(
-        r'<mark style="background-color:#ffe66d;'
-        r'padding:2px 4px;border-radius:3px;">\1</mark>',
-        escaped_document
-    )
-
-
-# =====================================================
+# =========================================================
 # DOCUMENT PROCESSING
-# =====================================================
-def process_document(file):
-    extracted_data = []
-    file_name = file.name
+# =========================================================
 
-    file_extension = file_name.rsplit(".", 1)[-1].lower()
+def process_uploaded_file(uploaded_file):
+
+    filename = uploaded_file.name
+    extension = filename.lower().split(".")[-1]
+
+    sections = []
 
     try:
 
-        # PDF PROCESSING
-        if file_extension == "pdf":
+        if extension == "pdf":
 
-            pdf_reader = PdfReader(file)
+            pdf = PdfReader(uploaded_file)
 
-            if pdf_reader.is_encrypted:
-                st.warning(
-                    f"{file_name}: Password-protected PDF cannot be processed."
-                )
-                return []
+            if pdf.is_encrypted:
 
-            for page_number, page in enumerate(pdf_reader.pages):
+                try:
+                    pdf.decrypt("")
+                except Exception:
+                    st.warning(f"Could not decrypt {filename}.")
+                    return []
 
-                text = page.extract_text()
+            for page_number, page in enumerate(pdf.pages):
 
-                if text and text.strip():
-                    extracted_data.append({
-                        "filename": file_name,
-                        "location": f"Page {page_number + 1}",
-                        "content": text.strip()
-                    })
+                text = page.extract_text() or ""
 
-            if not extracted_data:
-                st.warning(
-                    f"{file_name}: No selectable text was found. "
-                    "This may be a scanned PDF and requires OCR."
+                page_sections = split_into_sections(
+                    text,
+                    filename
                 )
 
-        # TXT PROCESSING
-        elif file_extension == "txt":
+                for section in page_sections:
 
-            text = file.getvalue().decode(
-                "utf-8-sig",
+                    section["location"] = (
+                        f"Page {page_number + 1}, "
+                        f"{section['location']}"
+                    )
+
+                    sections.append(section)
+
+        elif extension == "txt":
+
+            raw_text = uploaded_file.getvalue().decode(
+                "utf-8",
                 errors="ignore"
             )
 
-            sections = re.split(r"\n\s*\n", text)
-
-            for index, section in enumerate(sections):
-
-                if section.strip():
-                    extracted_data.append({
-                        "filename": file_name,
-                        "location": f"Section {index + 1}",
-                        "content": section.strip()
-                    })
-
-            if not extracted_data:
-                st.warning(f"{file_name}: The text file is empty.")
-
-        # CSV PROCESSING
-        elif file_extension == "csv":
-
-            df = pd.read_csv(
-                BytesIO(file.getvalue()),
-                encoding="utf-8-sig"
+            sections = split_into_sections(
+                raw_text,
+                filename
             )
 
-            if df.empty:
-                st.warning(f"{file_name}: The CSV file contains no data.")
-                return []
+        elif extension == "csv":
 
-            df = df.fillna("")
+            df = pd.read_csv(uploaded_file)
 
             for index, row in df.iterrows():
 
-                row_parts = []
-
-                for column, value in row.items():
-
-                    if str(value).strip():
-                        row_parts.append(f"{column}: {value}")
-
-                row_text = " | ".join(row_parts)
+                row_text = " | ".join(
+                    f"{column}: {value}"
+                    for column, value in row.items()
+                    if pd.notna(value)
+                )
 
                 if row_text.strip():
 
-                    extracted_data.append({
-                        "filename": file_name,
-                        "location": f"Row {index + 2}",
-                        "content": row_text
+                    sections.append({
+                        "content": row_text,
+                        "file": filename,
+                        "location": f"Row {index + 1}"
                     })
 
-            if not extracted_data:
-                st.warning(f"{file_name}: No readable CSV rows found.")
+        else:
 
-    except Exception as error:
+            st.warning(
+                f"Unsupported file format: {filename}"
+            )
+
+    except Exception as e:
 
         st.error(
-            f"Error processing {file_name}: {error}"
+            f"Error processing {filename}: {str(e)}"
         )
 
-    return extracted_data
+    return sections
 
 
-# =====================================================
+# =========================================================
+# TF-IDF CALCULATION
+# =========================================================
+
+def calculate_tfidf_scores(query, documents):
+
+    query_tokens = tokenize(query)
+
+    if not query_tokens or not documents:
+        return []
+
+    document_tokens = [
+        tokenize(document["content"])
+        for document in documents
+    ]
+
+    total_documents = len(documents)
+
+    document_frequency = Counter()
+
+    for tokens in document_tokens:
+
+        for word in set(tokens):
+            document_frequency[word] += 1
+
+    def calculate_vector(tokens):
+
+        frequency = Counter(tokens)
+        vector = {}
+
+        for word, count in frequency.items():
+
+            tf = count / max(len(tokens), 1)
+
+            idf = math.log(
+                (total_documents + 1) /
+                (document_frequency[word] + 1)
+            ) + 1
+
+            vector[word] = tf * idf
+
+        return vector
+
+    query_vector = calculate_vector(query_tokens)
+
+    results = []
+
+    for index, document in enumerate(documents):
+
+        doc_vector = calculate_vector(
+            document_tokens[index]
+        )
+
+        dot_product = sum(
+            query_vector.get(word, 0) *
+            doc_vector.get(word, 0)
+            for word in query_vector
+        )
+
+        query_magnitude = math.sqrt(
+            sum(value ** 2 for value in query_vector.values())
+        )
+
+        doc_magnitude = math.sqrt(
+            sum(value ** 2 for value in doc_vector.values())
+        )
+
+        if query_magnitude == 0 or doc_magnitude == 0:
+            similarity = 0
+
+        else:
+
+            similarity = (
+                dot_product /
+                (query_magnitude * doc_magnitude)
+            )
+
+        query_identifiers = extract_identifiers(query)
+
+        document_identifiers = extract_identifiers(
+            document["content"]
+        )
+
+        exact_matches = (
+            query_identifiers.intersection(
+                document_identifiers
+            )
+        )
+
+        if exact_matches:
+            similarity = min(1.0, similarity + 0.65)
+
+        if similarity >= MIN_RELEVANCE_SCORE:
+
+            results.append({
+                "content": document["content"],
+                "file": document["file"],
+                "location": document["location"],
+                "score": similarity,
+                "identifiers": list(exact_matches),
+                "keywords": list(
+                    set(query_tokens).intersection(
+                        set(document_tokens[index])
+                    )
+                )
+            })
+
+    results.sort(
+        key=lambda item: item["score"],
+        reverse=True
+    )
+
+    return results
+
+
+# =========================================================
+# MATCH CLASSIFICATION
+# =========================================================
+
+def classify_match(result):
+
+    if result["identifiers"]:
+
+        return "Exact Identifier Match"
+
+    elif result["keywords"]:
+
+        return "Keyword Match"
+
+    return "Relevance Match"
+
+
+# =========================================================
+# HIGHLIGHT MATCHING TEXT
+# =========================================================
+
+def highlight_text(content, keywords, identifiers):
+
+    escaped_content = html.escape(str(content))
+
+    terms = set(keywords) | set(identifiers)
+
+    for term in sorted(
+        terms,
+        key=len,
+        reverse=True
+    ):
+
+        if not term:
+            continue
+
+        pattern = re.compile(
+            re.escape(html.escape(term)),
+            re.IGNORECASE
+        )
+
+        escaped_content = pattern.sub(
+            lambda match: (
+                f"<mark>{match.group(0)}</mark>"
+            ),
+            escaped_content
+        )
+
+    return escaped_content
+
+
+# =========================================================
 # TRANSACTION EXTRACTION
-# =====================================================
-def extract_transactions(evidence_items):
-    """
-    Extract explicitly stated account-to-account transfers.
-    Does not infer transactions from incomplete information.
-    """
+# =========================================================
+
+def extract_transactions(results):
 
     transactions = []
+
+    pattern = re.compile(
+        r"(?:from\s+account\s+)?"
+        r"([A-Z]{1,5}\d{2,10})"
+        r".{0,100}?"
+        r"(?:to|transferred to|sent to)\s+"
+        r"(?:account\s+)?"
+        r"([A-Z]{1,5}\d{2,10})"
+        r".{0,100}?"
+        r"(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d{1,2})?)",
+        re.IGNORECASE
+    )
+
+    for result in results:
+
+        matches = pattern.findall(
+            result["content"]
+        )
+
+        for source, destination, amount in matches:
+
+            try:
+                amount_value = float(
+                    amount.replace(",", "")
+                )
+
+                transactions.append({
+                    "From Account": source.upper(),
+                    "To Account": destination.upper(),
+                    "Amount (₹)": amount_value,
+                    "Source File": result["file"]
+                })
+
+            except ValueError:
+                continue
+
+    unique_transactions = []
     seen = set()
 
-    currency = r"(?:₹|Rs\.?|INR)\s*"
-    amount_pattern = r"([\d,]+(?:\.\d{1,2})?)"
-
-    transfer_pattern = re.compile(
-        r"\btransferred\s+"
-        + currency + amount_pattern
-        + r"\s+from\s+Account\s+([A-Z]\d+)"
-        + r"\s+to\s+Account\s+([A-Z]\d+)",
-        re.IGNORECASE
-    )
-
-    received_pattern = re.compile(
-        r"\bAccount\s+([A-Z]\d+)"
-        r"\s+received\s+"
-        + currency + amount_pattern
-        + r"\s+from\s+Account\s+([A-Z]\d+)",
-        re.IGNORECASE
-    )
-
-    def add_transaction(sender, recipient, amount, item):
-
-        sender = sender.upper()
-        recipient = recipient.upper()
-
-        numeric_amount = float(amount.replace(",", ""))
+    for transaction in transactions:
 
         key = (
-            sender,
-            recipient,
-            numeric_amount
+            transaction["From Account"],
+            transaction["To Account"],
+            transaction["Amount (₹)"],
+            transaction["Source File"]
         )
 
         if key not in seen:
 
             seen.add(key)
+            unique_transactions.append(transaction)
 
-            transactions.append({
-                "from": sender,
-                "to": recipient,
-                "amount": numeric_amount,
-                "source": (
-                    f'{item["filename"]} — {item["location"]}'
-                )
-            })
-
-    for item in evidence_items:
-
-        content = item["content"]
-
-        # Example:
-        # transferred ₹50,000 from Account A102 to Account B205
-
-        for amount, sender, recipient in transfer_pattern.findall(content):
-
-            add_transaction(
-                sender,
-                recipient,
-                amount,
-                item
-            )
-
-        # Example:
-        # Account B205 received ₹20,000 from Account D410
-
-        for recipient, amount, sender in received_pattern.findall(content):
-
-            add_transaction(
-                sender,
-                recipient,
-                amount,
-                item
-            )
-
-    return transactions
+    return unique_transactions
 
 
-# =====================================================
+# =========================================================
 # INVESTIGATION SUMMARY
-# =====================================================
-def show_investigation_summary(relevant_items, question):
+# =========================================================
 
-    transactions = extract_transactions(relevant_items)
+def show_investigation_summary(results):
 
-    query_accounts = {
-        identifier.upper()
-        for identifier in extract_identifiers(question)
-        if re.fullmatch(
-            r"[A-Z]{1,5}\d+",
-            identifier,
-            re.IGNORECASE
-        )
-    }
+    st.subheader("📊 Investigation Summary")
 
-    st.divider()
-    st.subheader("🧾 Investigation Summary")
+    if not results:
 
-    st.caption(
-        "Automatically compiled from retrieved evidence sections. "
-        "This is an evidence summary, not a finding of guilt or wrongdoing."
+        st.info("No relevant evidence found.")
+        return
+
+    transactions = extract_transactions(results)
+
+    col1, col2, col3 = st.columns(3)
+
+    col1.metric(
+        "Evidence Sections",
+        len(results)
     )
 
-    if query_accounts:
+    col2.metric(
+        "Transactions Found",
+        len(transactions)
+    )
 
-        st.write(
-            "**Account identifier(s) in query:** "
-            + ", ".join(sorted(query_accounts))
+    involved_accounts = set()
+
+    for result in results:
+
+        involved_accounts.update(
+            extract_identifiers(result["content"])
         )
+
+    col3.metric(
+        "Identifiers Found",
+        len(involved_accounts)
+    )
 
     if transactions:
 
-        total_amount = sum(
-            tx["amount"] for tx in transactions
-        )
+        st.markdown("#### 💳 Extracted Transactions")
 
-        accounts_involved = set()
-
-        for tx in transactions:
-            accounts_involved.add(tx["from"])
-            accounts_involved.add(tx["to"])
-
-        col1, col2, col3 = st.columns(3)
-
-        col1.metric(
-            "Transfers identified",
-            len(transactions)
-        )
-
-        col2.metric(
-            "Total identified transfer value",
-            f"₹{total_amount:,.2f}"
-        )
-
-        col3.metric(
-            "Accounts involved",
-            len(accounts_involved)
-        )
-
-        st.markdown("**Identified account transfers**")
-
-        transaction_df = pd.DataFrame([
-            {
-                "From": tx["from"],
-                "To": tx["to"],
-                "Amount": f'₹{tx["amount"]:,.2f}',
-                "Evidence source": tx["source"]
-            }
-            for tx in transactions
-        ])
+        df = pd.DataFrame(transactions)
 
         st.dataframe(
-            transaction_df,
+            df,
             use_container_width=True,
             hide_index=True
+        )
+
+        total_amount = sum(
+            transaction["Amount (₹)"]
+            for transaction in transactions
+        )
+
+        st.metric(
+            "Total Transaction Amount",
+            f"₹{total_amount:,.2f}"
         )
 
     else:
 
         st.info(
-            "No clearly worded account-to-account transfer was found "
-            "in the retrieved evidence. The summary does not infer "
-            "a transaction."
+            "No explicitly worded account-to-account "
+            "transactions were extracted."
         )
 
-    suspicious_items = [
-        item for item in relevant_items
-        if re.search(
-            r"\bsuspicious\b|\bfraudulent\b|\bunauthori[sz]ed\b",
-            item["content"],
-            re.IGNORECASE
-        )
-    ]
+    if involved_accounts:
 
-    st.markdown(
-        "**Investigation flags mentioned in retrieved evidence**"
-    )
-
-    if suspicious_items:
-
-        for item in suspicious_items:
-
-            st.warning(
-                f'Flag mentioned in evidence: '
-                f'{item["filename"]} — {item["location"]}. '
-                f'Review the source excerpt above.'
-            )
-
-    else:
+        st.markdown("#### 🏦 Identifiers / Accounts")
 
         st.write(
-            "No explicit suspicious-activity wording "
-            "was found in these results."
+            ", ".join(sorted(involved_accounts))
         )
 
 
-# =====================================================
-# APPLICATION HEADER
-# =====================================================
-st.title("🔎 ForensicQuery")
+# =========================================================
+# SAVE INVESTIGATION HISTORY
+# =========================================================
 
-st.subheader(
-    "TF-IDF-Based Intelligent Evidence Retrieval System"
-)
+def save_investigation(name, question, results):
 
-st.write(
-    "Upload multiple evidence documents and search for relevant "
-    "information using natural-language questions. "
-    "Review matching evidence with its original source and location."
-)
+    try:
 
-st.divider()
+        supabase = get_supabase_client()
 
+        user_id = st.session_state.user["id"]
 
-# =====================================================
-# DOCUMENT UPLOAD
-# =====================================================
-st.header("📂 Upload Evidence Documents")
+        result_data = []
 
-uploaded_files = st.file_uploader(
-    "Upload PDF, TXT or CSV files",
-    type=["pdf", "txt", "csv"],
-    accept_multiple_files=True
-)
+        for result in results:
 
+            result_data.append({
+                "content": result["content"],
+                "file": result["file"],
+                "location": result["location"],
+                "score": result["score"],
+                "identifiers": result["identifiers"],
+                "keywords": result["keywords"],
+                "match_type": classify_match(result)
+            })
 
-# =====================================================
-# PROCESS UPLOADED DOCUMENTS
-# =====================================================
-all_evidence = []
+        data = {
+            "user_id": user_id,
+            "investigation_name": name,
+            "question": question,
+            "result_data": result_data
+        }
 
-if uploaded_files:
+        supabase.table(
+            "investigation_history"
+        ).insert(data).execute()
 
-    with st.spinner("Processing uploaded documents..."):
+        st.success("Investigation saved successfully!")
 
-        for uploaded_file in uploaded_files:
+    except Exception as e:
 
-            evidence = process_document(uploaded_file)
-            all_evidence.extend(evidence)
-
-    if all_evidence:
-
-        st.success(
-            f"Successfully processed {len(uploaded_files)} file(s) "
-            f"and extracted {len(all_evidence)} evidence section(s)."
+        st.error(
+            f"Could not save investigation: {str(e)}"
         )
 
-    else:
 
-        st.warning(
-            "No readable evidence was extracted from the uploaded files."
+# =========================================================
+# INVESTIGATION HISTORY
+# =========================================================
+
+def show_history():
+
+    st.title("📁 Investigation History")
+
+    try:
+
+        supabase = get_supabase_client()
+
+        user_id = st.session_state.user["id"]
+
+        response = (
+            supabase.table("investigation_history")
+            .select("*")
+            .eq("user_id", user_id)
+            .order("created_at", desc=True)
+            .execute()
         )
 
-st.divider()
+        records = response.data or []
+
+        if not records:
+
+            st.info(
+                "You have not saved any investigations yet."
+            )
+
+            return
+
+        for record in records:
+
+            with st.expander(
+                f"🔎 {record['investigation_name']} "
+                f"— {record['created_at'][:10]}"
+            ):
+
+                st.write(
+                    f"**Investigation Question:** "
+                    f"{record['question']}"
+                )
+
+                results = record.get("result_data", [])
+
+                st.write(
+                    f"**Evidence Sections:** {len(results)}"
+                )
+
+                for index, result in enumerate(results):
+
+                    st.markdown(
+                        f"**Result {index + 1}**"
+                    )
+
+                    st.caption(
+                        f"File: {result['file']} | "
+                        f"Location: {result['location']} | "
+                        f"Match: {result['match_type']}"
+                    )
+
+                    st.write(result["content"])
+
+                if st.button(
+                    "🗑️ Delete Investigation",
+                    key=f"delete_{record['id']}"
+                ):
+
+                    try:
+
+                        supabase.table(
+                            "investigation_history"
+                        ).delete().eq(
+                            "id", record["id"]
+                        ).eq(
+                            "user_id", user_id
+                        ).execute()
+
+                        st.success(
+                            "Investigation deleted."
+                        )
+
+                        st.rerun()
+
+                    except Exception as e:
+
+                        st.error(
+                            f"Deletion failed: {str(e)}"
+                        )
+
+    except Exception as e:
+
+        st.error(
+            f"Could not load investigation history: {str(e)}"
+        )
 
 
-# =====================================================
-# SEARCH EVIDENCE
-# =====================================================
-st.header("🔍 Search Evidence")
+# =========================================================
+# LOGIN / REGISTRATION SCREEN
+# =========================================================
 
-question = st.text_input(
-    "Enter your investigation question:",
-    placeholder="Example: Find transactions involving Account A102"
-)
+def show_authentication():
+
+    st.title("🔎 ForensicQuery")
+
+    st.subheader(
+        "TF-IDF-Based Intelligent Evidence Retrieval System"
+    )
+
+    st.write(
+        "Securely search, retrieve and analyze "
+        "digital evidence."
+    )
+
+    st.divider()
+
+    login_tab, register_tab = st.tabs([
+        "🔐 Login",
+        "📝 Create Account"
+    ])
+
+    with login_tab:
+
+        st.markdown("### Welcome Back")
+
+        with st.form("login_form"):
+
+            email = st.text_input(
+                "Email Address",
+                key="login_email"
+            )
+
+            password = st.text_input(
+                "Password",
+                type="password",
+                key="login_password"
+            )
+
+            submitted = st.form_submit_button(
+                "Login",
+                use_container_width=True
+            )
+
+            if submitted:
+
+                if not email or not password:
+
+                    st.warning(
+                        "Please enter your email and password."
+                    )
+
+                else:
+
+                    login_user(
+                        email.strip(),
+                        password
+                    )
+
+    with register_tab:
+
+        st.markdown("### Create Your Account")
+
+        with st.form("register_form"):
+
+            email = st.text_input(
+                "Email Address",
+                key="register_email"
+            )
+
+            password = st.text_input(
+                "Password",
+                type="password",
+                key="register_password"
+            )
+
+            confirm_password = st.text_input(
+                "Confirm Password",
+                type="password"
+            )
+
+            submitted = st.form_submit_button(
+                "Create Account",
+                use_container_width=True
+            )
+
+            if submitted:
+
+                if not email or not password:
+
+                    st.warning(
+                        "Please fill in all required fields."
+                    )
+
+                elif password != confirm_password:
+
+                    st.error("Passwords do not match.")
+
+                elif len(password) < 6:
+
+                    st.error(
+                        "Password must contain at least 6 characters."
+                    )
+
+                else:
+
+                    register_user(
+                        email.strip(),
+                        password
+                    )
+
+    st.divider()
+
+    st.caption(
+        "ForensicQuery | HACKDAY 2.0"
+    )
 
 
-if st.button("Search Evidence", type="primary"):
+# =========================================================
+# NEW INVESTIGATION PAGE
+# =========================================================
+
+def show_new_investigation():
+
+    st.title("🔎 ForensicQuery")
+
+    st.subheader(
+        "Intelligent Digital Evidence Retrieval"
+    )
+
+    st.write(
+        "Upload evidence documents and search for "
+        "relevant information using TF-IDF-based retrieval."
+    )
+
+    st.divider()
+
+    investigation_name = st.text_input(
+        "Investigation Name",
+        placeholder="Example: Financial Fraud Investigation"
+    )
+
+    st.markdown("### 📂 Upload Evidence Documents")
+
+    uploaded_files = st.file_uploader(
+        "Upload PDF, TXT or CSV files",
+        type=["pdf", "txt", "csv"],
+        accept_multiple_files=True
+    )
 
     if not uploaded_files:
 
-        st.warning("Please upload documents first.")
-
-    elif not all_evidence:
-
-        st.warning("No searchable evidence is available.")
-
-    elif not question.strip():
-
-        st.warning("Please enter an investigation question.")
-
-    else:
-
-        documents = [
-            item["content"]
-            for item in all_evidence
-        ]
-
-        with st.spinner("Searching evidence..."):
-
-            similarities = search_evidence(
-                documents,
-                question
-            )
-
-        ranked_indices = sorted(
-            range(len(similarities)),
-            key=lambda index: similarities[index],
-            reverse=True
+        st.info(
+            "Upload at least one evidence document to begin."
         )
 
-        # Keep exact identifier matches.
-        # For keyword-only matches, apply a minimum score.
-        relevant_results = []
+        return
 
-        for index in ranked_indices:
+    documents = []
 
-            score = similarities[index]
+    for uploaded_file in uploaded_files:
 
-            match_type, identifiers, keywords = classify_match(
-                all_evidence[index]["content"],
-                question
+        extracted_sections = process_uploaded_file(
+            uploaded_file
+        )
+
+        documents.extend(extracted_sections)
+
+    st.success(
+        f"Successfully processed {len(uploaded_files)} "
+        f"file(s) and extracted {len(documents)} "
+        f"evidence section(s)."
+    )
+
+    if not documents:
+
+        st.warning(
+            "No readable evidence sections were extracted."
+        )
+
+        return
+
+    st.divider()
+
+    st.markdown("### 🔍 Search Evidence")
+
+    question = st.text_input(
+        "Enter your investigation question:",
+        placeholder="Example: Find transactions involving Account A102."
+    )
+
+    if st.button(
+        "Search Evidence",
+        type="primary",
+        use_container_width=True
+    ):
+
+        if not question.strip():
+
+            st.warning(
+                "Please enter an investigation question."
             )
 
-            if match_type == "Exact Identifier Match":
+            return
 
-                relevant_results.append(index)
+        results = calculate_tfidf_scores(
+            question,
+            documents
+        )
 
-            elif (
-                score >= MIN_RELEVANCE_SCORE
-                and len(keywords) >= 1
-            ):
+        st.session_state.last_search = {
+            "question": question,
+            "results": results
+        }
 
-                relevant_results.append(index)
+    if st.session_state.last_search:
+
+        last_search = st.session_state.last_search
+
+        results = last_search["results"]
 
         st.divider()
+
         st.subheader("📋 Search Results")
 
-        if not relevant_results:
+        st.write(
+            f"Found {len(results)} relevant evidence "
+            f"section(s)."
+        )
 
-            st.info(
-                "Insufficient matching evidence was found for this query. "
-                "Try another identifier or more specific keywords."
-            )
+        exact_count = sum(
+            1 for result in results
+            if classify_match(result) == "Exact Identifier Match"
+        )
+
+        keyword_count = sum(
+            1 for result in results
+            if classify_match(result) == "Keyword Match"
+        )
+
+        col1, col2, col3 = st.columns(3)
+
+        col1.metric(
+            "Total Results",
+            len(results)
+        )
+
+        col2.metric(
+            "Exact Identifier Matches",
+            exact_count
+        )
+
+        col3.metric(
+            "Keyword Matches",
+            keyword_count
+        )
+
+        st.markdown(
+            "🟢 Exact Identifier Match | "
+            "🔵 Keyword Match | "
+            "🟨 Highlighted matching text"
+        )
+
+        if results:
+
+            for index, result in enumerate(results):
+
+                match_type = classify_match(result)
+
+                if match_type == "Exact Identifier Match":
+
+                    icon = "🟢"
+
+                elif match_type == "Keyword Match":
+
+                    icon = "🔵"
+
+                else:
+
+                    icon = "🟡"
+
+                st.markdown(
+                    f"### {icon} Result {index + 1} "
+                    f"| Relevance: {result['score'] * 100:.2f}%"
+                )
+
+                st.caption(
+                    f"Match Type: {match_type}"
+                )
+
+                st.caption(
+                    f"Source File: {result['file']} | "
+                    f"Location: {result['location']}"
+                )
+
+                highlighted = highlight_text(
+                    result["content"],
+                    result["keywords"],
+                    result["identifiers"]
+                )
+
+                st.markdown(
+                    f"<div style='padding:12px;"
+                    f"border:1px solid #ddd;"
+                    f"border-radius:8px;'>"
+                    f"{highlighted}"
+                    f"</div>",
+                    unsafe_allow_html=True
+                )
+
+                st.progress(
+                    min(result["score"], 1.0)
+                )
+
+                st.divider()
+
+            show_investigation_summary(results)
 
         else:
 
-            exact_count = 0
-            keyword_count = 0
-
-            for index in relevant_results:
-
-                match_type, _, _ = classify_match(
-                    all_evidence[index]["content"],
-                    question
-                )
-
-                if match_type == "Exact Identifier Match":
-                    exact_count += 1
-
-                else:
-                    keyword_count += 1
-
-            st.success(
-                f"Found {len(relevant_results)} relevant evidence section(s)."
+            st.warning(
+                "No relevant evidence found for this question."
             )
 
-            # Match count metrics
-            metric_columns = st.columns(
-                sum(
-                    count > 0
-                    for count in [exact_count, keyword_count]
-                )
-            )
+        st.divider()
 
-            metric_index = 0
+        st.markdown("### 💾 Save Investigation")
 
-            if exact_count:
+        if st.button(
+            "Save Investigation",
+            use_container_width=True
+        ):
 
-                metric_columns[metric_index].metric(
-                    "🟢 Exact Identifier Matches",
-                    exact_count
+            if not investigation_name.strip():
+
+                st.warning(
+                    "Enter an investigation name before saving."
                 )
 
-                metric_index += 1
+            else:
 
-            if keyword_count:
-
-                metric_columns[metric_index].metric(
-                    "🔵 Keyword Matches",
-                    keyword_count
+                save_investigation(
+                    investigation_name.strip(),
+                    last_search["question"],
+                    results
                 )
 
-            st.markdown(
-                "🟨 **Highlighted matching text**"
-            )
 
-            st.caption(
-                "The relevance score is a ranking indicator generated "
-                "by the search algorithm. It is not a probability "
-                "or a measure of factual certainty."
-            )
+# =========================================================
+# MAIN APPLICATION
+# =========================================================
 
-            relevant_items = []
+def main():
 
-            for rank, index in enumerate(
-                relevant_results,
-                start=1
-            ):
+    # Initialize/check the connection before authentication.
+    get_supabase_client()
 
-                result = all_evidence[index]
+    # Show authentication screen if user is not logged in.
+    if not st.session_state.user:
 
-                relevant_items.append(result)
+        show_authentication()
+        return
 
-                score = similarities[index] * 100
+    # Sidebar
+    st.sidebar.title("🔎 ForensicQuery")
 
-                match_type, identifiers, keywords = classify_match(
-                    result["content"],
-                    question
-                )
+    st.sidebar.write(
+        f"Logged in as:\n"
+        f"**{st.session_state.user['email']}**"
+    )
 
-                if match_type == "Exact Identifier Match":
+    st.sidebar.divider()
 
-                    badge = "🟢 Exact Identifier Match"
+    page = st.sidebar.radio(
+        "Navigation",
+        [
+            "New Investigation",
+            "Investigation History"
+        ]
+    )
 
-                else:
+    st.sidebar.divider()
 
-                    badge = "🔵 Keyword Match"
+    if st.sidebar.button(
+        "🚪 Logout",
+        use_container_width=True
+    ):
 
-                with st.expander(
-                    f"Result {rank} | "
-                    f"Relevance Score: {score:.2f}% | "
-                    f"{match_type}"
-                ):
+        logout_user()
 
-                    st.markdown(
-                        f"**Match Type:** {badge}"
-                    )
+    if page == "New Investigation":
 
-                    st.write(
-                        f'**Source File:** {result["filename"]}'
-                    )
+        show_new_investigation()
 
-                    st.write(
-                        f'**Location:** {result["location"]}'
-                    )
+    elif page == "Investigation History":
 
-                    st.write("**Matched Identifiers:**")
+        show_history()
 
-                    st.write(
-                        ", ".join(identifiers)
-                        if identifiers
-                        else "No exact identifier match."
-                    )
+    st.divider()
 
-                    st.write("**Matched Keywords:**")
-
-                    st.write(
-                        ", ".join(keywords)
-                        if keywords
-                        else "No ordinary keyword matches."
-                    )
-
-                    st.write("**Evidence Content:**")
-
-                    highlighted = highlight_evidence(
-                        result["content"],
-                        keywords,
-                        identifiers
-                    )
-
-                    st.markdown(
-                        highlighted,
-                        unsafe_allow_html=True
-                    )
-
-                    st.write(
-                        f"**Retrieval Relevance Score:** {score:.2f}%"
-                    )
-
-                    st.progress(
-                        min(max(similarities[index], 0), 1)
-                    )
-
-            # Investigation summary
-            show_investigation_summary(
-                relevant_items,
-                question
-            )
+    st.caption(
+        "ForensicQuery | HACKDAY 2.0 | "
+        "Intelligent Evidence Retrieval System"
+    )
 
 
-# =====================================================
-# FOOTER
-# =====================================================
-st.divider()
+# =========================================================
+# RUN APPLICATION
+# =========================================================
 
-st.markdown(
-    """
-    <div style="text-align:center;color:gray;">
-        ForensicQuery | Evidence Retrieval System | HackDay 2.0
-    </div>
-    """,
-    unsafe_allow_html=True
-)
+if __name__ == "__main__":
+
+    main()
