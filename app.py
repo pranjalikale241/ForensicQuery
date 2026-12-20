@@ -7,6 +7,7 @@ import math
 import html
 from collections import Counter
 
+
 # =====================================================
 # PAGE CONFIGURATION
 # =====================================================
@@ -16,6 +17,9 @@ st.set_page_config(
     layout="wide"
 )
 
+MIN_RELEVANCE_SCORE = 0.08
+
+
 # =====================================================
 # TEXT PROCESSING
 # =====================================================
@@ -24,7 +28,9 @@ STOP_WORDS = {
     "of", "to", "from", "in", "on", "at", "by",
     "for", "and", "or", "with", "as", "this",
     "that", "find", "all", "involving",
-    "account", "accounts", "ip", "address"
+    "account", "accounts", "ip", "address",
+    "show", "me", "what", "which", "who",
+    "about", "related", "give", "details"
 }
 
 
@@ -55,12 +61,14 @@ def extract_identifiers(text):
 # TF-IDF SEARCH ENGINE
 # =====================================================
 def search_evidence(documents, question):
+    if not documents:
+        return []
 
     tokenized_docs = [tokenize(doc) for doc in documents]
     query_tokens = tokenize(question)
 
-    if not documents:
-        return []
+    if not query_tokens:
+        return [0.0] * len(documents)
 
     total_docs = len(documents)
     document_frequency = Counter()
@@ -79,7 +87,6 @@ def search_evidence(documents, question):
     query_vector = {}
 
     for word, count in query_counts.items():
-
         if word in idf:
             query_vector[word] = (
                 count / max(len(query_tokens), 1)
@@ -93,12 +100,11 @@ def search_evidence(documents, question):
     scores = []
 
     for index, tokens in enumerate(tokenized_docs):
-
         frequencies = Counter(tokens)
         total_words = len(tokens)
 
         if total_words == 0:
-            scores.append(0)
+            scores.append(0.0)
             continue
 
         document_vector = {
@@ -118,30 +124,26 @@ def search_evidence(documents, question):
         if doc_norm and query_norm:
             similarity = dot_product / (doc_norm * query_norm)
         else:
-            similarity = 0
+            similarity = 0.0
 
         document_identifiers = extract_identifiers(documents[index])
-
-        matched_identifiers = (
-            query_identifiers & document_identifiers
-        )
+        matched_identifiers = query_identifiers & document_identifiers
 
         identifier_bonus = min(
-            len(matched_identifiers) * 0.5, 0.8
+            len(matched_identifiers) * 0.5,
+            0.8
         )
 
         matched_keywords = set(query_tokens) & set(tokens)
 
+        # If the query contains an identifier but the document
+        # does not contain it, require at least two keyword matches.
         if query_identifiers and not matched_identifiers:
-
             if len(matched_keywords) < 2:
-                scores.append(0)
+                scores.append(0.0)
                 continue
 
-        final_score = min(
-            similarity + identifier_bonus, 1.0
-        )
-
+        final_score = min(similarity + identifier_bonus, 1.0)
         scores.append(final_score)
 
     return scores
@@ -151,13 +153,10 @@ def search_evidence(documents, question):
 # MATCH CLASSIFICATION
 # =====================================================
 def classify_match(document, question):
-
     query_identifiers = extract_identifiers(question)
     document_identifiers = extract_identifiers(document)
 
-    exact_matches = (
-        query_identifiers & document_identifiers
-    )
+    exact_matches = query_identifiers & document_identifiers
 
     query_words = set(tokenize(question))
     document_words = set(tokenize(document))
@@ -165,7 +164,6 @@ def classify_match(document, question):
     matched_keywords = query_words & document_words
 
     if exact_matches:
-
         return (
             "Exact Identifier Match",
             sorted(exact_matches),
@@ -183,7 +181,6 @@ def classify_match(document, question):
 # EVIDENCE HIGHLIGHTING
 # =====================================================
 def highlight_evidence(document, keywords, identifiers):
-
     terms = sorted(
         set(keywords + identifiers),
         key=len,
@@ -195,14 +192,10 @@ def highlight_evidence(document, keywords, identifiers):
     if not terms:
         return escaped_document
 
-    safe_terms = [
-        html.escape(term) for term in terms
-    ]
+    safe_terms = [html.escape(term) for term in terms]
 
     pattern = re.compile(
-        "(" + "|".join(
-            re.escape(term) for term in safe_terms
-        ) + ")",
+        "(" + "|".join(re.escape(term) for term in safe_terms) + ")",
         re.IGNORECASE
     )
 
@@ -217,69 +210,98 @@ def highlight_evidence(document, keywords, identifiers):
 # DOCUMENT PROCESSING
 # =====================================================
 def process_document(file):
-
     extracted_data = []
-
     file_name = file.name
-    file_extension = file_name.split(".")[-1].lower()
+
+    file_extension = file_name.rsplit(".", 1)[-1].lower()
 
     try:
 
+        # PDF PROCESSING
         if file_extension == "pdf":
 
             pdf_reader = PdfReader(file)
+
+            if pdf_reader.is_encrypted:
+                st.warning(
+                    f"{file_name}: Password-protected PDF cannot be processed."
+                )
+                return []
 
             for page_number, page in enumerate(pdf_reader.pages):
 
                 text = page.extract_text()
 
                 if text and text.strip():
-
                     extracted_data.append({
                         "filename": file_name,
                         "location": f"Page {page_number + 1}",
                         "content": text.strip()
                     })
 
+            if not extracted_data:
+                st.warning(
+                    f"{file_name}: No selectable text was found. "
+                    "This may be a scanned PDF and requires OCR."
+                )
+
+        # TXT PROCESSING
         elif file_extension == "txt":
 
             text = file.getvalue().decode(
-                "utf-8",
+                "utf-8-sig",
                 errors="ignore"
             )
 
-            sections = re.split(
-                r"\n\s*\n",
-                text
-            )
+            sections = re.split(r"\n\s*\n", text)
 
             for index, section in enumerate(sections):
 
                 if section.strip():
-
                     extracted_data.append({
                         "filename": file_name,
                         "location": f"Section {index + 1}",
                         "content": section.strip()
                     })
 
+            if not extracted_data:
+                st.warning(f"{file_name}: The text file is empty.")
+
+        # CSV PROCESSING
         elif file_extension == "csv":
 
             df = pd.read_csv(
-                BytesIO(file.getvalue())
+                BytesIO(file.getvalue()),
+                encoding="utf-8-sig"
             )
+
+            if df.empty:
+                st.warning(f"{file_name}: The CSV file contains no data.")
+                return []
+
+            df = df.fillna("")
 
             for index, row in df.iterrows():
 
-                row_text = " ".join(
-                    str(value) for value in row.values
-                )
+                row_parts = []
 
-                extracted_data.append({
-                    "filename": file_name,
-                    "location": f"Row {index + 2}",
-                    "content": row_text
-                })
+                for column, value in row.items():
+
+                    if str(value).strip():
+                        row_parts.append(f"{column}: {value}")
+
+                row_text = " | ".join(row_parts)
+
+                if row_text.strip():
+
+                    extracted_data.append({
+                        "filename": file_name,
+                        "location": f"Row {index + 2}",
+                        "content": row_text
+                    })
+
+            if not extracted_data:
+                st.warning(f"{file_name}: No readable CSV rows found.")
 
     except Exception as error:
 
@@ -291,102 +313,89 @@ def process_document(file):
 
 
 # =====================================================
-# INVESTIGATION SUMMARY HELPERS
+# TRANSACTION EXTRACTION
 # =====================================================
 def extract_transactions(evidence_items):
     """
-    Extract explicitly stated account-to-account transfers
-    with dates and transaction IDs.
+    Extract explicitly stated account-to-account transfers.
+    Does not infer transactions from incomplete information.
     """
 
     transactions = []
     seen = set()
 
+    currency = r"(?:₹|Rs\.?|INR)\s*"
+    amount_pattern = r"([\d,]+(?:\.\d{1,2})?)"
+
     transfer_pattern = re.compile(
-        r"(?:On\s+)?"
-        r"(\d{1,2}\s+[A-Za-z]+\s+\d{4})"
-        r".*?transaction\s+ID\s+([A-Z0-9-]+)"
-        r".*?transferred\s+₹\s*([\d,]+)"
-        r"\s+from\s+Account\s+([A-Z]\d+)"
-        r"\s+to\s+Account\s+([A-Z]\d+)",
+        r"\btransferred\s+"
+        + currency + amount_pattern
+        + r"\s+from\s+Account\s+([A-Z]\d+)"
+        + r"\s+to\s+Account\s+([A-Z]\d+)",
         re.IGNORECASE
     )
 
     received_pattern = re.compile(
-        r"(?:On\s+)?"
-        r"(\d{1,2}\s+[A-Za-z]+\s+\d{4})"
-        r".*?transaction\s+ID\s+([A-Z0-9-]+)"
-        r".*?Account\s+([A-Z]\d+)"
-        r"\s+received\s+₹\s*([\d,]+)"
-        r"\s+from\s+Account\s+([A-Z]\d+)",
+        r"\bAccount\s+([A-Z]\d+)"
+        r"\s+received\s+"
+        + currency + amount_pattern
+        + r"\s+from\s+Account\s+([A-Z]\d+)",
         re.IGNORECASE
     )
+
+    def add_transaction(sender, recipient, amount, item):
+
+        sender = sender.upper()
+        recipient = recipient.upper()
+
+        numeric_amount = float(amount.replace(",", ""))
+
+        key = (
+            sender,
+            recipient,
+            numeric_amount
+        )
+
+        if key not in seen:
+
+            seen.add(key)
+
+            transactions.append({
+                "from": sender,
+                "to": recipient,
+                "amount": numeric_amount,
+                "source": (
+                    f'{item["filename"]} — {item["location"]}'
+                )
+            })
 
     for item in evidence_items:
 
         content = item["content"]
 
-        # Explicit transfer statements
-        for date, txn_id, amount, sender, recipient in (
-            transfer_pattern.findall(content)
-        ):
+        # Example:
+        # transferred ₹50,000 from Account A102 to Account B205
 
-            key = txn_id.upper()
+        for amount, sender, recipient in transfer_pattern.findall(content):
 
-            if key not in seen:
+            add_transaction(
+                sender,
+                recipient,
+                amount,
+                item
+            )
 
-                seen.add(key)
+        # Example:
+        # Account B205 received ₹20,000 from Account D410
 
-                transactions.append({
+        for recipient, amount, sender in received_pattern.findall(content):
 
-                    "date": date,
-
-                    "transaction_id": txn_id.upper(),
-
-                    "from": sender.upper(),
-
-                    "to": recipient.upper(),
-
-                    "amount": int(
-                        amount.replace(",", "")
-                    ),
-
-                    "source": (
-                        f'{item["filename"]} — '
-                        f'{item["location"]}'
-                    )
-                })
-
-        # Explicit received statements
-        for date, txn_id, recipient, amount, sender in (
-            received_pattern.findall(content)
-        ):
-
-            key = txn_id.upper()
-
-            if key not in seen:
-
-                seen.add(key)
-
-                transactions.append({
-
-                    "date": date,
-
-                    "transaction_id": txn_id.upper(),
-
-                    "from": sender.upper(),
-
-                    "to": recipient.upper(),
-
-                    "amount": int(
-                        amount.replace(",", "")
-                    ),
-
-                    "source": (
-                        f'{item["filename"]} — '
-                        f'{item["location"]}'
-                    )
-                })
+            add_transaction(
+                sender,
+                recipient,
+                amount,
+                item
+            )
 
     return transactions
 
@@ -396,16 +405,11 @@ def extract_transactions(evidence_items):
 # =====================================================
 def show_investigation_summary(relevant_items, question):
 
-    transactions = extract_transactions(
-        relevant_items
-    )
+    transactions = extract_transactions(relevant_items)
 
     query_accounts = {
-
         identifier.upper()
-
         for identifier in extract_identifiers(question)
-
         if re.fullmatch(
             r"[A-Z]{1,5}\d+",
             identifier,
@@ -414,13 +418,11 @@ def show_investigation_summary(relevant_items, question):
     }
 
     st.divider()
-
     st.subheader("🧾 Investigation Summary")
 
     st.caption(
-        "Automatically compiled from the evidence sections "
-        "retrieved for this search. This is a summary of "
-        "evidence, not a finding of guilt or wrongdoing."
+        "Automatically compiled from retrieved evidence sections. "
+        "This is an evidence summary, not a finding of guilt or wrongdoing."
     )
 
     if query_accounts:
@@ -436,17 +438,12 @@ def show_investigation_summary(relevant_items, question):
             tx["amount"] for tx in transactions
         )
 
-        senders = {
-            tx["from"] for tx in transactions
-        }
+        accounts_involved = set()
 
-        recipients = {
-            tx["to"] for tx in transactions
-        }
+        for tx in transactions:
+            accounts_involved.add(tx["from"])
+            accounts_involved.add(tx["to"])
 
-        all_accounts = senders | recipients
-
-        # Summary metrics
         col1, col2, col3 = st.columns(3)
 
         col1.metric(
@@ -456,35 +453,23 @@ def show_investigation_summary(relevant_items, question):
 
         col2.metric(
             "Total identified transfer value",
-            f"₹{total_amount:,.0f}"
+            f"₹{total_amount:,.2f}"
         )
 
         col3.metric(
             "Accounts involved",
-            len(all_accounts)
+            len(accounts_involved)
         )
 
-        # Transaction table
-        st.markdown(
-            "**Identified account transfers**"
-        )
+        st.markdown("**Identified account transfers**")
 
         transaction_df = pd.DataFrame([
-
             {
-                "Date": tx["date"],
-
-                "Transaction ID": tx["transaction_id"],
-
                 "From": tx["from"],
-
                 "To": tx["to"],
-
-                "Amount": f'₹{tx["amount"]:,.0f}',
-
+                "Amount": f'₹{tx["amount"]:,.2f}',
                 "Evidence source": tx["source"]
             }
-
             for tx in transactions
         ])
 
@@ -494,28 +479,16 @@ def show_investigation_summary(relevant_items, question):
             hide_index=True
         )
 
-        # Account list
-        st.markdown("**Accounts identified in transfers**")
-
-        st.write(
-            ", ".join(sorted(all_accounts))
-        )
-
     else:
 
         st.info(
-            "No clearly worded account-to-account transfer "
-            "was found in the retrieved evidence. "
-            "The summary does not infer a transaction."
+            "No clearly worded account-to-account transfer was found "
+            "in the retrieved evidence. The summary does not infer "
+            "a transaction."
         )
 
-    # Investigation flags
     suspicious_items = [
-
-        item
-
-        for item in relevant_items
-
+        item for item in relevant_items
         if re.search(
             r"\bsuspicious\b|\bfraudulent\b|\bunauthori[sz]ed\b",
             item["content"],
@@ -533,8 +506,7 @@ def show_investigation_summary(relevant_items, question):
 
             st.warning(
                 f'Flag mentioned in evidence: '
-                f'{item["filename"]} — '
-                f'{item["location"]}. '
+                f'{item["filename"]} — {item["location"]}. '
                 f'Review the source excerpt above.'
             )
 
@@ -552,12 +524,13 @@ def show_investigation_summary(relevant_items, question):
 st.title("🔎 ForensicQuery")
 
 st.subheader(
-    "AI-Powered Evidence Retrieval System"
+    "TF-IDF-Based Intelligent Evidence Retrieval System"
 )
 
 st.write(
-    "Upload multiple documents and search for relevant "
-    "evidence using natural-language questions."
+    "Upload multiple evidence documents and search for relevant "
+    "information using natural-language questions. "
+    "Review matching evidence with its original source and location."
 )
 
 st.divider()
@@ -569,11 +542,8 @@ st.divider()
 st.header("📂 Upload Evidence Documents")
 
 uploaded_files = st.file_uploader(
-
     "Upload PDF, TXT or CSV files",
-
     type=["pdf", "txt", "csv"],
-
     accept_multiple_files=True
 )
 
@@ -585,31 +555,24 @@ all_evidence = []
 
 if uploaded_files:
 
-    with st.spinner(
-        "Processing uploaded documents..."
-    ):
+    with st.spinner("Processing uploaded documents..."):
 
         for uploaded_file in uploaded_files:
 
-            evidence = process_document(
-                uploaded_file
-            )
-
+            evidence = process_document(uploaded_file)
             all_evidence.extend(evidence)
 
     if all_evidence:
 
         st.success(
-            f"Successfully processed "
-            f"{len(uploaded_files)} file(s) and "
-            f"extracted {len(all_evidence)} "
-            f"evidence section(s)."
+            f"Successfully processed {len(uploaded_files)} file(s) "
+            f"and extracted {len(all_evidence)} evidence section(s)."
         )
 
     else:
 
         st.warning(
-            "No readable evidence found."
+            "No readable evidence was extracted from the uploaded files."
         )
 
 st.divider()
@@ -621,37 +584,24 @@ st.divider()
 st.header("🔍 Search Evidence")
 
 question = st.text_input(
-
     "Enter your investigation question:",
-
-    placeholder=(
-        "Example: Find transactions involving Account A102"
-    )
+    placeholder="Example: Find transactions involving Account A102"
 )
 
 
-if st.button(
-    "Search Evidence",
-    type="primary"
-):
+if st.button("Search Evidence", type="primary"):
 
     if not uploaded_files:
 
-        st.warning(
-            "Please upload documents first."
-        )
+        st.warning("Please upload documents first.")
 
     elif not all_evidence:
 
-        st.warning(
-            "No searchable evidence is available."
-        )
+        st.warning("No searchable evidence is available.")
 
     elif not question.strip():
 
-        st.warning(
-            "Please enter an investigation question."
-        )
+        st.warning("Please enter an investigation question.")
 
     else:
 
@@ -660,9 +610,7 @@ if st.button(
             for item in all_evidence
         ]
 
-        with st.spinner(
-            "Searching evidence..."
-        ):
+        with st.spinner("Searching evidence..."):
 
             similarities = search_evidence(
                 documents,
@@ -670,34 +618,43 @@ if st.button(
             )
 
         ranked_indices = sorted(
-
             range(len(similarities)),
-
             key=lambda index: similarities[index],
-
             reverse=True
         )
 
-        relevant_results = [
+        # Keep exact identifier matches.
+        # For keyword-only matches, apply a minimum score.
+        relevant_results = []
 
-            index
+        for index in ranked_indices:
 
-            for index in ranked_indices
+            score = similarities[index]
 
-            if similarities[index] > 0
-        ]
+            match_type, identifiers, keywords = classify_match(
+                all_evidence[index]["content"],
+                question
+            )
+
+            if match_type == "Exact Identifier Match":
+
+                relevant_results.append(index)
+
+            elif (
+                score >= MIN_RELEVANCE_SCORE
+                and len(keywords) >= 1
+            ):
+
+                relevant_results.append(index)
 
         st.divider()
-
-        st.subheader(
-            "📋 Search Results"
-        )
+        st.subheader("📋 Search Results")
 
         if not relevant_results:
 
             st.info(
-                "No relevant evidence found. "
-                "Try different keywords or identifiers."
+                "Insufficient matching evidence was found for this query. "
+                "Try another identifier or more specific keywords."
             )
 
         else:
@@ -708,34 +665,25 @@ if st.button(
             for index in relevant_results:
 
                 match_type, _, _ = classify_match(
-
                     all_evidence[index]["content"],
-
                     question
                 )
 
                 if match_type == "Exact Identifier Match":
-
                     exact_count += 1
 
                 else:
-
                     keyword_count += 1
 
             st.success(
-                f"Found {len(relevant_results)} "
-                f"relevant evidence section(s)."
+                f"Found {len(relevant_results)} relevant evidence section(s)."
             )
 
-            # Match metrics
+            # Match count metrics
             metric_columns = st.columns(
-
                 sum(
                     count > 0
-                    for count in [
-                        exact_count,
-                        keyword_count
-                    ]
+                    for count in [exact_count, keyword_count]
                 )
             )
 
@@ -761,9 +709,14 @@ if st.button(
                 "🟨 **Highlighted matching text**"
             )
 
+            st.caption(
+                "The relevance score is a ranking indicator generated "
+                "by the search algorithm. It is not a probability "
+                "or a measure of factual certainty."
+            )
+
             relevant_items = []
 
-            # Display evidence results
             for rank, index in enumerate(
                 relevant_results,
                 start=1
@@ -775,26 +728,22 @@ if st.button(
 
                 score = similarities[index] * 100
 
-                match_type, identifiers, keywords = (
-                    classify_match(
-                        result["content"],
-                        question
-                    )
+                match_type, identifiers, keywords = classify_match(
+                    result["content"],
+                    question
                 )
 
-                badge = (
+                if match_type == "Exact Identifier Match":
 
-                    "🟢 Exact Identifier Match"
+                    badge = "🟢 Exact Identifier Match"
 
-                    if match_type == "Exact Identifier Match"
+                else:
 
-                    else "🔵 Keyword Match"
-                )
+                    badge = "🔵 Keyword Match"
 
                 with st.expander(
-
                     f"Result {rank} | "
-                    f"Relevance: {score:.2f}% | "
+                    f"Relevance Score: {score:.2f}% | "
                     f"{match_type}"
                 ):
 
@@ -810,42 +759,27 @@ if st.button(
                         f'**Location:** {result["location"]}'
                     )
 
-                    st.write(
-                        "**Matched Identifiers:**"
-                    )
+                    st.write("**Matched Identifiers:**")
 
                     st.write(
-
                         ", ".join(identifiers)
-
                         if identifiers
-
                         else "No exact identifier match."
                     )
 
-                    st.write(
-                        "**Matched Keywords:**"
-                    )
+                    st.write("**Matched Keywords:**")
 
                     st.write(
-
                         ", ".join(keywords)
-
                         if keywords
-
                         else "No ordinary keyword matches."
                     )
 
-                    st.write(
-                        "**Evidence Content:**"
-                    )
+                    st.write("**Evidence Content:**")
 
                     highlighted = highlight_evidence(
-
                         result["content"],
-
                         keywords,
-
                         identifiers
                     )
 
@@ -855,14 +789,11 @@ if st.button(
                     )
 
                     st.write(
-                        f"**Relevance Score:** {score:.2f}%"
+                        f"**Retrieval Relevance Score:** {score:.2f}%"
                     )
 
                     st.progress(
-                        min(
-                            max(similarities[index], 0),
-                            1
-                        )
+                        min(max(similarities[index], 0), 1)
                     )
 
             # Investigation summary
@@ -878,12 +809,10 @@ if st.button(
 st.divider()
 
 st.markdown(
-
     """
     <div style="text-align:center;color:gray;">
         ForensicQuery | Evidence Retrieval System | HackDay 2.0
     </div>
     """,
-
     unsafe_allow_html=True
 )
